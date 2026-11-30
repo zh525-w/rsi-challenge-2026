@@ -1,5 +1,13 @@
 # 智训引擎：A/B/C 三数据集续训工程（Harness SDK 1.0.5）
 
+## 企业赛正式提交版本：v24（2026-11-30）
+
+- 提交镜像：平台镜像 26，sha256 `11d343e6f22c3f02…`；A 段隐层 96，B/C 沿用 v20。
+- 实测隐藏集：A `Accuracy 0.913426 / Macro F1 0.911372`，B `RMSE 66.173094`（基线 681.160），C `RMSE 56.182216`。
+- 实验记录：`docs/v24-experiments.md`；资源口径与对照实验：`docs/v20-experiments.md`。
+
+> 说明：根目录的 `contest_submission.py` 是 v18 历史基线（B 段尚未引入 log1p、A 隐层 64）。v24 相对它的差异只有三处，已在 `docs/v24-experiments.md` 第“v18 → v24 的功能差异”一节逐条列出；镜像内的源码才是平台实际执行的版本。
+
 本目录把三个官方训练包原样接入，共用一套适配层与 NumPy 模型：
 
 - A：UCI Gas Sensor Array Drift，六类气体分类，Macro-F1；
@@ -14,24 +22,21 @@ python3 /app/harness.py train
 python3 /app/harness.py predict
 ```
 
-## 训练路径（v19）
+## 训练路径（v20 / v24）
 
-每一轮都从平台给出的父检查点继续，不再有快速冻结、预置最佳权重或 400 行探针：
+每一轮都从平台给出的父检查点继续：
 
-1. 读取公开 `train.jsonl` 与 `validation.jsonl`。C 的 113,089 行训练样本全量读入，验证集 23,049 行全量保留。
-2. 读取父检查点的权重、标准化参数、Adam 一阶/二阶矩和累计步数；网络宽度不一致时直接报错，不会偷偷从零重训。
-3. 调用平台模型一次，让模型根据“当前数据集、训练前验证分、最近两轮结果”返回本轮
-   `learning_rate / epochs / batch_size`；这三个值直接用于本轮训练，只做安全范围裁剪。
-4. 在公开训练集上执行真实梯度更新，Adam `step` 随父检查点继续累加；候选检查点保存训练后的权重和优化器状态。
-5. 在公开验证集上比较训练前后的指标，并做分段护栏：平均分变好且没有阶段崩掉才采纳候选，否则 `finish` 仍选父模型，但候选本身是真实训练出来的。
+1. 读取公开 `train.jsonl` 与 `validation.jsonl`；C 的 113,089 行训练样本做水库抽样，验证集全量保留。
+2. 读取父检查点的权重、标准化参数、Adam 一阶/二阶矩和累计步数；宽度不一致时按 `expand_hidden` 左上加宽，旧单元输出不变。
+3. 调用平台模型一次，让模型根据“当前数据集、训练前验证分、最近两轮结果”返回本轮 `learning_rate / epochs / batch_size`，只做安全范围裁剪。
+4. 在公开训练集上执行真实梯度更新，Adam `step` 随父检查点继续累加。
+5. 在公开验证集上做分段护栏：平均分变好且没有阶段崩掉才采纳候选，否则 `finish` 仍选父模型。
 6. `round.json` 与 `finish.configuration` 同时记录 `validation_before`、`validation_after`、`model_reply`、`model_call_id`，便于平台复核。
-
-v19 在三套数据上分别做逐样本归一化（A）、逐行标准化（B）与原始尺度（C），隐层由父检查点的 32/24/32 扩到 64；新单元权重置零，扩宽后的第一步输出与父模型完全一致。没有“把父检查点原样复制一份当候选”的分支；也不长期冻结任何数据集。C 每轮照常训练，只有分段护栏在候选某段明显变差时阻止它被选为最终模型。
 
 ## 目录
 
 ```text
-contest_submission.py   训练、决策、采纳护栏、预测
+contest_submission.py   训练、决策、采纳护栏、预测（v18 基线）
 harness.py              SDK 入口
 rsi/core.py             NumPy MLP、特征抽取、打分
 contest_harness/        SDK 1.0.5 协议层
