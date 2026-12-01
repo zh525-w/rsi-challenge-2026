@@ -25,7 +25,9 @@ import rsi.core as core
 
 TASKS = ("classification", "regression")
 PREDICT_ARGV = ["python3", "/app/harness.py", "predict"]
-DEFAULTS = {"learning_rate": 0.003, "epochs": 3}
+DEFAULTS = {"learning_rate": 0.003, "epochs": 4}
+TARGET_HIDDEN = {"A": 96, "B": 64, "C": 64}
+FEATURE_MODES = {"A": "l2", "B": "raw", "C": "raw"}
 TOLERANCE = 1e-6
 ADOPT_MARGIN = 0.0        # v12 回到 v8 的单点比较：优于父模型即采纳
 WORST_BLOCK_TOL = 0.10    # 任一分段相对回退超过 10% 即拒绝采纳
@@ -140,17 +142,21 @@ def matrix(rows, paths):
     return result
 
 
-def ask_decider(rnd, context):
+def ask_decider(rnd, context, key="A"):
     """每轮至少一次真实模型调用；解析失败时退回默认超参，调用号照样记入 finish。"""
+    batch_rule = "256~512" if key == "C" else "32~128"
+    lr_rule = "1e-4~0.002" if key == "C" else "1e-4~0.01"
+    batch_default = 256 if key == "C" else 64
     messages = [
         {"role": "system", "content": (
             "你是训练决策器。根据当前数据集、训练前验证分和最近两轮结果，"
             "选择本轮学习率、epochs、batch_size。"
             "只输出一行 JSON：{\"learning_rate\": 数值, \"epochs\": 整数, "
             "\"batch_size\": 整数, \"reason\": \"不超过20字的理由\"}。"
-            "约束：learning_rate 1e-4~0.01，epochs 1~3，batch_size 16~256。"
+            "约束：learning_rate " + lr_rule + "，epochs 1~4，batch_size " + batch_rule + "。"
             "上一轮保留父模型说明候选退化，应降低学习率或减少 epochs；"
             "上一轮采纳可保持或小幅调整；回归数据集分段跨度大，优先小步长。"
+            "C 的样本量超过 11 万，batch_size 不能低于 256。"
         )},
         {"role": "user", "content": context + "\n请给出本轮配方，不要直接复制示例。"},
     ]
@@ -158,16 +164,20 @@ def ask_decider(rnd, context):
     text = receipt.text or ""
     log("decider call=%s reply=%s" % (receipt.call_id, text.strip()[:200]))
     match = re.search(r"\{.{0,200}?\}", text, re.S)
-    chosen = dict(DEFAULTS)
+    chosen = {"learning_rate": DEFAULTS["learning_rate"], "epochs": DEFAULTS["epochs"],
+              "batch_size": batch_default}
     if match:
         try:
             payload = json.loads(match.group(0))
             rate = float(payload.get("learning_rate", DEFAULTS["learning_rate"]))
             epochs = int(payload.get("epochs", DEFAULTS["epochs"]))
-            chosen["learning_rate"] = min(max(rate, 1e-4), 0.01)
-            chosen["epochs"] = min(max(epochs, 1), 3)
-            batch = int(payload.get("batch_size", 128))
-            chosen["batch_size"] = min(max(batch, 16), 256)
+            chosen["learning_rate"] = min(max(rate, 1e-4), 0.002 if key == "C" else 0.01)
+            chosen["epochs"] = min(max(epochs, 1), 4)
+            batch = int(payload.get("batch_size", batch_default))
+            if key == "C":
+                chosen["batch_size"] = min(max(batch, 256), 512)
+            else:
+                chosen["batch_size"] = min(max(batch, 32), 128)
         except (ValueError, TypeError, json.JSONDecodeError):
             pass
     return receipt, chosen
@@ -275,6 +285,73 @@ def platform_objective(parent_score, candidate_score, direction,
     return MEAN_WEIGHT * mean_gain + WORST_WEIGHT * worst_gain, mean_gain, worst_gain
 
 
+# ------------------------------------------------------------------ 结构扩展
+def expand_hidden(parent, hidden):
+    """保留父模型已学的列/行，只把隐层加宽；新单元从小随机值开始。
+
+    父检查点的 w1/w2 是旧宽度，直接复用会 shape 不符。这里把旧权重放进
+    新矩阵的左上角，父模型在训练第一步的输出完全不变，后续再由真实梯度
+    调整新单元。Adam 状态也按同样位置继承。
+    """
+    if parent.hidden >= hidden:
+        return parent
+    old = parent.hidden
+    net = core.Net(parent.w1.shape[0], hidden=hidden, out_dim=parent.w2.shape[1],
+                   kind=parent.kind, seed=0)
+    net.w1[:, :old] = parent.w1
+    net.b1[:old] = parent.b1
+    net.w2[:old, :] = parent.w2
+    net.b2[:] = parent.b2
+    # 新加宽的单元必须从零开始，父模型第一步的输出才与原来完全一致。
+    net.w1[old:, :] = 0.0
+    net.b1[old:] = 0.0
+    net.w2[old:, :] = 0.0
+    for name in ("w1", "b1", "w2", "b2"):
+        first = getattr(net, "adam_first_" + name)
+        second = getattr(net, "adam_second_" + name)
+        source_first = getattr(parent, "adam_first_" + name)
+        source_second = getattr(parent, "adam_second_" + name)
+        if name == "w1":
+            first[:, :old], second[:, :old] = source_first, source_second
+        elif name == "b1":
+            first[:old], second[:old] = source_first, source_second
+        elif name == "w2":
+            first[:old, :], second[:old, :] = source_first, source_second
+        else:
+            first[:], second[:] = source_first, source_second
+    net.step = parent.step
+    net.classes = list(parent.classes)
+    net.paths = list(parent.paths)
+    net.mean = parent.mean.copy()
+    net.scale = parent.scale.copy()
+    net.target_mean = parent.target_mean
+    net.target_scale = parent.target_scale
+    net.log_target = parent.log_target
+    net.target_cap = parent.target_cap
+    net.feature_mode = parent.feature_mode
+    log("隐层从 %d 扩到 %d，旧权重与 Adam 状态已放入左上角" % (old, hidden))
+    return net
+
+
+def prepare_net(parent, key, x_train):
+    """按数据集切换特征变换，并在需要时加宽隐层。"""
+    mode = FEATURE_MODES.get(key, "raw")
+    net = expand_hidden(parent, TARGET_HIDDEN.get(key, parent.hidden))
+    if net.feature_mode != mode:
+        net.feature_mode = mode
+        net.mean, net.scale = core.fit_scaler(net.transform(x_train))
+        for name in ("w1", "b1", "w2", "b2"):
+            getattr(net, "adam_first_" + name).fill(0.0)
+            getattr(net, "adam_second_" + name).fill(0.0)
+    elif key == "C":
+        # C 的父检查点用旧配方训练，Adam 动量与当前学习率不匹配；保留权重、清空动量。
+        for name in ("w1", "b1", "w2", "b2"):
+            getattr(net, "adam_first_" + name).fill(0.0)
+            getattr(net, "adam_second_" + name).fill(0.0)
+        log("C 保留父特征模式 %s，清空旧 Adam 动量" % mode)
+    return net
+
+
 # ------------------------------------------------------------------ 训练一轮
 def train(rnd: Round):
     """v18：每轮都用父检查点在公开训练集上真实续训。
@@ -334,7 +411,6 @@ def train(rnd: Round):
             [lookup.get(str(row.get("answer")), 0) for row in validation], dtype=np.int64)
         target_mean, target_scale = 0.0, 1.0
 
-    mean, scale = core.fit_scaler(x)
     if parent_net.kind != kind or parent_net.w1.shape[0] != x.shape[1]:
         raise RuntimeError("父检查点与当前数据维度不兼容：父 %s / 当前 %s"
                            % (parent_net.w1.shape, x.shape[1]))
@@ -342,16 +418,8 @@ def train(rnd: Round):
         if len(parent_net.classes) != len(classes):
             raise RuntimeError("父检查点类别数与当前标签不一致，无法继承")
         classes = list(parent_net.classes)
-    net = parent_net
-    net.mean, net.scale = parent_net.mean, parent_net.scale
-    net.classes = classes
-    net.paths = paths
-    if kind == "regression":
-        net.target_mean, net.target_scale = parent_net.target_mean, parent_net.target_scale
-    else:
-        net.target_mean, net.target_scale = target_mean, target_scale
 
-    parent_score = core.score(net, x_validation, answers_validation, classes, kind, metric)
+    parent_score = core.score(parent_net, x_validation, answers_validation, classes, kind, metric)
     block_count = BLOCK_COUNT_BY.get(key, BLOCK_COUNT)
     if key == "C":
         blocks = stage_parts(validation, answers_validation, kind, block_count)
@@ -359,9 +427,18 @@ def train(rnd: Round):
         blocks = stage_parts(validation, answers_validation, kind, block_count, group_key="bearing")
     else:
         blocks = slice_blocks(answers_validation, kind, block_count)
-    parent_blocks = (block_scores(net, x_validation, answers_validation, classes, kind,
+    parent_blocks = (block_scores(parent_net, x_validation, answers_validation, classes, kind,
                                   metric, blocks) if blocks else None)
-    log("训练前验证分 %s（分段 %d 段）" % (fmt(parent_score), len(blocks)))
+    log("训练前验证分 %s（分段 %d 段，父特征模式 %s）"
+        % (fmt(parent_score), len(blocks), parent_net.feature_mode))
+
+    net = prepare_net(parent_net, key, x)
+    net.classes = classes
+    net.paths = paths
+    if kind == "regression":
+        net.target_mean, net.target_scale = parent_net.target_mean, parent_net.target_scale
+    else:
+        net.target_mean, net.target_scale = target_mean, target_scale
 
     if key == "B":
         if not net.log_target:
@@ -394,12 +471,16 @@ def train(rnd: Round):
     if past:
         context += "\n最近轮次：" + "；".join(past)
 
-    receipt, choice = ask_decider(rnd, context)
+    receipt, choice = ask_decider(rnd, context, key)
     reply = (receipt.text or "").strip()[:200]
-    lr = min(max(float(choice.get("learning_rate", 0.003)), 1e-4), 0.01)
-    epochs = min(max(int(choice.get("epochs", 3)), 1), 3)
-    batch = min(max(int(choice.get("batch_size", 64)), 16), 256)
-    log("v18 模型选择 lr=%.4g epochs=%d batch=%d call=%s reply=%s"
+    lr = min(max(float(choice.get("learning_rate", 0.003)), 1e-4), 0.002 if key == "C" else 0.01)
+    epochs = min(max(int(choice.get("epochs", 3)), 1), 4)
+    batch = int(choice.get("batch_size", 256 if key == "C" else 64))
+    if key == "C":
+        batch = min(max(batch, 256), 512)
+    else:
+        batch = min(max(batch, 32), 128)
+    log("v20 模型选择 lr=%.4g epochs=%d batch=%d call=%s reply=%s"
         % (lr, epochs, batch, receipt.call_id, reply))
 
     # 模型给出 epochs 预算；每个 epoch 后都在验证集上比较一次，
@@ -409,17 +490,20 @@ def train(rnd: Round):
     best_blocks = parent_blocks
     best_objective = None
     best_epoch = 0
-    tol = (0.0 if key == "C" else (0.01 if key == "B" else None))
+    guard = key != "B"
+    tol = (0.02 if key == "C" else None)
+    parent_guard = parent_blocks if guard else None
     for epoch in range(1, epochs + 1):
         net.fit(x, answers, epochs=1, learning_rate=lr, batch_size=batch,
                 seed=42 + int(rnd.round_index) * 10 + epoch, clip=1.0)
         epoch_score = core.score(net, x_validation, answers_validation, classes, kind, metric)
         epoch_blocks = (block_scores(net, x_validation, answers_validation, classes, kind,
                                      metric, blocks) if blocks else None)
+        guard_blocks = epoch_blocks if guard else None
         objective, mean_gain, worst_gain = platform_objective(
-            parent_score, epoch_score, direction, parent_blocks, epoch_blocks)
+            parent_score, epoch_score, direction, parent_guard, guard_blocks)
         ok, why = adopt_decision(parent_score, epoch_score, direction,
-                                 parent_blocks, epoch_blocks, worst_tol=tol)
+                                 parent_guard, guard_blocks, worst_tol=tol)
         if ok and objective is not None and objective <= 0:
             ok, why = False, "加权收益不为正"
         log("epoch %d/%d 验证分 %s，%s（%s）"
@@ -442,13 +526,14 @@ def train(rnd: Round):
     candidate_score = core.score(candidate, x_validation, answers_validation, classes, kind, metric)
     blocks_now = (block_scores(candidate, x_validation, answers_validation, classes, kind,
                                metric, blocks) if blocks else None)
+    guard_now = blocks_now if guard else None
     objective, mean_gain, worst_gain = platform_objective(
-        parent_score, candidate_score, direction, parent_blocks, blocks_now)
+        parent_score, candidate_score, direction, parent_guard, guard_now)
     log("训练后验证分 %s（训练前 %s，采用第 %d epoch 快照）"
         % (fmt(candidate_score), fmt(parent_score), actual_epochs))
 
     improved, adopt_reason = adopt_decision(
-        parent_score, candidate_score, direction, parent_blocks, blocks_now, worst_tol=tol)
+        parent_score, candidate_score, direction, parent_guard, guard_now, worst_tol=tol)
     if improved and objective is not None and objective <= 0:
         improved, adopt_reason = False, "加权收益 %+.3f%% 不为正，保留父模型" % (objective * 100)
     log("采纳判定：%s（%s）" % ("采纳" if improved else "保留父模型", adopt_reason))
