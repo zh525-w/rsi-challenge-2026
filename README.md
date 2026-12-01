@@ -6,7 +6,7 @@
 - 实测隐藏集：A `Accuracy 0.913426 / Macro F1 0.911372`，B `RMSE 66.173094`（基线 681.160），C `RMSE 56.182216`。
 - 实验记录：`docs/v24-experiments.md`；资源口径与对照实验：`docs/v20-experiments.md`。
 
-> 说明：根目录的 `contest_submission.py` 是 v18 历史基线（B 段尚未引入 log1p、A 隐层 64）。v24 相对它的差异只有三处，已在 `docs/v24-experiments.md` 第“v18 → v24 的功能差异”一节逐条列出；镜像内的源码才是平台实际执行的版本。
+> 源码一致性：根目录 `contest_submission.py` 与镜像 26 内的源码逐字节相同（git blob `9dd39db2…`，33,152 字节，`TARGET_HIDDEN = {"A": 96, "B": 64, "C": 64}`）。v18 → v24 的三处功能差异另见 `docs/v24-experiments.md`。
 
 本目录把三个官方训练包原样接入，共用一套适配层与 NumPy 模型：
 
@@ -36,7 +36,7 @@ python3 /app/harness.py predict
 ## 目录
 
 ```text
-contest_submission.py   训练、决策、采纳护栏、预测（v18 基线）
+contest_submission.py   训练、决策、采纳护栏、预测（v24）
 harness.py              SDK 入口
 rsi/core.py             NumPy MLP、特征抽取、打分
 contest_harness/        SDK 1.0.5 协议层
